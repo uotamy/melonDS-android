@@ -24,7 +24,10 @@ jobs:
         run: |
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDKMANAGER" --licenses > /dev/null
-          "$SDKMANAGER" "platforms;android-37" "cmake;3.22.1" "ndk;28.0.13004108"
+          "$SDKMANAGER" "cmake;3.22.1" "ndk;28.0.13004108"
+          # android-37 may only exist on the canary channel; if it cannot be
+          # installed here, AGP downloads the platform itself during the build.
+          "$SDKMANAGER" --channel=3 "platforms;android-37" || true
 
       - name: Build debug APK
         run: |
