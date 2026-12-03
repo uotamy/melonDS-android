@@ -27,7 +27,7 @@ class GlContext(sharedEglContext: Long? = null) {
         }
 
         config = createGlConfig()
-        context = createContext(display.nativeHandle, config.nativeHandle, sharedEglContext ?: 0)
+        context = createContext(display.nativeHandle, config.nativeHandle, sharedEglContext ?: 0L)
         if (context == 0L) {
             throw GlContextException("Failed to create context: ${EGL14.eglGetError()}")
         }
@@ -68,7 +68,10 @@ class GlContext(sharedEglContext: Long? = null) {
     }
 
     fun destroy() {
-        destroyContext(display.nativeHandle, context)
+        if (context != 0L) {
+            destroyContext(display.nativeHandle, context)
+            context = 0L
+        }
 
         if (pbufferSurface != EGL14.EGL_NO_SURFACE) {
             EGL14.eglDestroySurface(display, pbufferSurface)
@@ -79,7 +82,6 @@ class GlContext(sharedEglContext: Long? = null) {
         EGL14.eglReleaseThread()
 
         display = EGL14.EGL_NO_DISPLAY
-        context = 0L
     }
 
     fun createWindowSurface(surface: Surface): EGLSurface {
@@ -123,9 +125,6 @@ class GlContext(sharedEglContext: Long? = null) {
 
         return eglConfig[0]!!
     }
-
-    // Because we need to use a shared EGL context, and we can't build an EGLContext instance from a native context instance, we need to perform context manipulation
-    // operations on the native side instead of using the Java wrappers
 
     private external fun createContext(display: Long, config: Long, sharedGlContext: Long): Long
     private external fun makeCurrent(display: Long, surface: Long, context: Long): Boolean

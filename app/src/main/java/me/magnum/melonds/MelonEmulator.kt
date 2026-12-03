@@ -47,7 +47,7 @@ object MelonEmulator {
         MOTION_PAK_RETAIL,
     }
 
-	external fun setupEmulator(
+    external fun setupEmulator(
         emulatorConfiguration: EmulatorConfiguration,
         dsiCameraSource: DSiCameraSource?,
         screenshotBuffer: ByteBuffer,
@@ -63,7 +63,7 @@ object MelonEmulator {
 
     external fun getRuntimeAchievements(): Array<RASimpleRuntimeAchievement>
 
-	fun loadRom(romUri: Uri, sramUri: Uri, gbaSlotType: GbaSlotType, gbaRomUri: Uri?, gbaSramUri: Uri?): LoadResult {
+    fun loadRom(romUri: Uri, sramUri: Uri, gbaSlotType: GbaSlotType, gbaRomUri: Uri?, gbaSramUri: Uri?): LoadResult {
         val loadResult = loadRomInternal(romUri.toString(), sramUri.toString(), gbaSlotType.ordinal, gbaRomUri?.toString(), gbaSramUri?.toString())
         return when (loadResult) {
             0 -> LoadResult.SUCCESS
@@ -83,19 +83,19 @@ object MelonEmulator {
 
     private external fun bootFirmwareInternal(): Int
 
-	external fun startEmulation()
+    external fun startEmulation()
 
     external fun presentFrame(deadlineNs: Long, frameRenderCallback: FrameRenderCallback)
 
-	external fun getFPS(): Float
+    external fun getFPS(): Float
 
-	external fun pauseEmulation()
+    external fun pauseEmulation()
 
-	external fun resumeEmulation()
+    external fun resumeEmulation()
 
     external fun resetEmulation()
 
-	external fun stopEmulation()
+    external fun stopEmulation()
 
     fun saveState(path: Uri): Boolean {
         return saveStateInternal(path.toString())
@@ -113,15 +113,15 @@ object MelonEmulator {
 
     external fun getRewindWindow(): RewindWindow
 
-	external fun onScreenTouch(x: Int, y: Int)
+    external fun onScreenTouch(x: Int, y: Int)
 
-	external fun onScreenRelease()
+    external fun onScreenRelease()
 
-	fun onInputDown(input: Input) {
+    fun onInputDown(input: Input) {
         onKeyPress(input.keyCode)
     }
 
-	fun onInputUp(input: Input) {
+    fun onInputUp(input: Input) {
         onKeyRelease(input.keyCode)
     }
 

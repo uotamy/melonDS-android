@@ -74,6 +74,7 @@ Java_me_magnum_melonds_MelonEmulator_setupEmulator(JNIEnv* env, jobject thiz, jo
 
     MelonDSAndroid::setConfiguration(std::move(finalEmulatorConfiguration));
     MelonDSAndroid::setup(androidCameraHandler, std::move(androidEventMessenger), screenshotBufferPointer, 0);
+    MelonDSAndroid::setFastForwardSpeedState(false, fastForwardSpeedMultiplier);
     paused = false;
 }
 
@@ -247,6 +248,7 @@ Java_me_magnum_melonds_MelonEmulator_startEmulation(JNIEnv* env, jobject thiz)
     limitFps = true;
     targetFps = 60;
     isFastForwardEnabled = false;
+    MelonDSAndroid::setFastForwardSpeedState(false, fastForwardSpeedMultiplier);
 
     pthread_mutex_init(&emuThreadMutex, NULL);
     pthread_cond_init(&emuThreadCond, NULL);
@@ -536,6 +538,8 @@ Java_me_magnum_melonds_MelonEmulator_setFastForwardEnabled(JNIEnv* env, jobject 
             performanceHintSession->updateTargetWorkDuration(FRAME_DURATION_60FPS_NS);
         }
     }
+
+    MelonDSAndroid::setFastForwardSpeedState(isFastForwardEnabled, fastForwardSpeedMultiplier);
 }
 
 JNIEXPORT void JNICALL
@@ -555,6 +559,7 @@ Java_me_magnum_melonds_MelonEmulator_updateEmulatorConfiguration(JNIEnv* env, jo
     fastForwardSpeedMultiplier = newConfiguration.fastForwardSpeedMultiplier;
 
     MelonDSAndroid::updateEmulatorConfiguration(std::make_unique<MelonDSAndroid::EmulatorConfiguration>(std::move(newConfiguration)));
+    MelonDSAndroid::setFastForwardSpeedState(isFastForwardEnabled, fastForwardSpeedMultiplier);
 
     if (isFastForwardEnabled) {
         limitFps = fastForwardSpeedMultiplier > 0;

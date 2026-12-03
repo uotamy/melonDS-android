@@ -1,5 +1,5 @@
-import java.util.Properties
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import java.util.Properties
 
 plugins {
     alias(libs.plugins.android.application)
@@ -11,17 +11,28 @@ plugins {
     alias(libs.plugins.room)
 }
 
+val keystorePropertiesFile = rootProject.file("local.properties")
+val keystoreProperties = Properties().apply {
+    if (keystorePropertiesFile.exists()) {
+        keystorePropertiesFile.inputStream().use { load(it) }
+    }
+}
+
 android {
     signingConfigs {
         create("release") {
-            val props = Properties().apply {
-                val file = rootProject.file("local.properties")
-                if (file.exists()) load(file.inputStream())
+            if (keystoreProperties.containsKey("MELONDS_KEYSTORE")) {
+                storeFile = file(keystoreProperties.getProperty("MELONDS_KEYSTORE"))
+                storePassword = keystoreProperties.getProperty("MELONDS_KEYSTORE_PASSWORD")
+                keyAlias = keystoreProperties.getProperty("MELONDS_KEY_ALIAS")
+                keyPassword = keystoreProperties.getProperty("MELONDS_KEY_PASSWORD")
             }
-            (props["MELONDS_KEYSTORE"] as String?)?.let { storeFile = file(it) }
-            storePassword = props["MELONDS_KEYSTORE_PASSWORD"] as String? ?: ""
-            keyAlias = props["MELONDS_KEY_ALIAS"] as String? ?: ""
-            keyPassword = props["MELONDS_KEY_PASSWORD"] as String? ?: ""
+        }
+        create("debugConfig") {
+            storeFile = file("${rootDir}/debug.keystore")
+            storePassword = "android"
+            keyAlias = "androiddebugkey"
+            keyPassword = "android"
         }
     }
 
@@ -35,12 +46,13 @@ android {
         versionCode = AppConfig.versionCode
         versionName = AppConfig.versionName
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
         ndk {
-            abiFilters.addAll(listOf("arm64-v8a", "x86_64"))
+            abiFilters += listOf("armeabi-v7a", "arm64-v8a", "x86_64")
         }
         externalNativeBuild {
             cmake {
-                cppFlags("-std=c++17 -Wno-write-strings")
+                cppFlags("")
             }
         }
     }
@@ -57,41 +69,37 @@ android {
         }
         getByName("debug") {
             applicationIdSuffix = ".dev"
-        }
-    }
-
-    flavorDimensions += listOf("version", "build")
-    productFlavors {
-        create("playStore") {
-            dimension = "version"
-            versionNameSuffix = " PS"
-        }
-        create("gitHub") {
-            dimension = "version"
-            isDefault = true
-            versionNameSuffix = " GH"
-            ndk {
-                // Add 32 bit support only on GitHub releases
-                abiFilters.add("armeabi-v7a")
+            if (file("${rootDir}/debug.keystore").exists()) {
+                signingConfig = signingConfigs.getByName("debugConfig")
             }
         }
+    }
 
+    flavorDimensions += listOf("store", "version")
+    productFlavors {
+        create("playStore") {
+            dimension = "store"
+        }
+        create("gitHub") {
+            dimension = "store"
+        }
         create("prod") {
-            dimension = "build"
-            isDefault = true
+            dimension = "version"
         }
         create("nightly") {
-            dimension = "build"
+            dimension = "version"
             applicationIdSuffix = ".nightly"
-            versionNameSuffix = " (NIGHTLY)"
+            versionNameSuffix = "-nightly"
         }
     }
+
     externalNativeBuild {
         cmake {
             path = file("CMakeLists.txt")
             version = "3.22.1"
         }
     }
+
     sourceSets {
         // Adds exported schema location as test app assets.
         getByName("androidTest").assets.directories += "$projectDir/schemas"
@@ -159,6 +167,7 @@ dependencies {
     implementation(libs.hilt)
     implementation(libs.kotlin.serialization)
     implementation(libs.kotlinx.coroutines.rx)
+    implementation(libs.okhttp)
     implementation(libs.picasso)
     implementation(libs.commons.compress)
     implementation(libs.xz)

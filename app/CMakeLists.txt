@@ -13,11 +13,13 @@ set(CORE-LIB ../melonDS-android-lib)
 set(OBOE ${ANDROID-CPP}/oboe)
 set(FAAD2 ${ANDROID-CPP}/faad2)
 set(RCHEEVOS ${ANDROID-CPP}/rcheevos)
+set(PITCHSAFE ../pitchsafe)
 
 add_subdirectory(${CORE-LIB} ./melonDS-android-lib)
 add_subdirectory(${OBOE} ./oboe)
 add_subdirectory(${FAAD2} ./faad2)
 add_subdirectory(${RCHEEVOS} ./rcheevos)
+add_subdirectory(${PITCHSAFE} ./pitchsafe)
 add_subdirectory(${ANDROID-CPP}/enet ./enet)
 target_include_directories(enet INTERFACE ${ANDROID-CPP}/enet/include)
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/${CORE-LIB}/cmake")
@@ -70,5 +72,6 @@ target_include_directories(melonDS-android-frontend PUBLIC
         ${OBOE}/include
         ${FAAD2}/include
         ${RCHEEVOS}/include
+        ${PITCHSAFE}/include
 )
-target_link_libraries(melonDS-android-frontend android core net-utils oboe faad enet rcheevos EGL GLESv3)
+target_link_libraries(melonDS-android-frontend android core net-utils oboe faad enet rcheevos pitchsafe EGL GLESv3)

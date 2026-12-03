@@ -55,10 +55,6 @@ class EmulatorMessageQueue(private val eventHandler: EventHandler) {
             val looper = Looper.myLooper() ?: throw IllegalStateException("Current thread does not have a Looper")
 
             val readPipeFd = initMessagePipe()
-            if (readPipeFd < 0) {
-                throw RuntimeException("Failed to initialize native pipe")
-            }
-
             val fileDescriptor = ParcelFileDescriptor.fromFd(readPipeFd)
             if (fileDescriptor == null) {
                 throw RuntimeException("Failed to create ParcelFileDescriptor")
