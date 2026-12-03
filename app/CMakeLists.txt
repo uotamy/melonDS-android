@@ -9,6 +9,9 @@ set(CORE-LIB ../melonDS-android-lib)
 add_subdirectory(${CORE-LIB} ./melonDS-android-lib)
 include_directories(${CORE-LIB}/src/android)
 
+add_subdirectory(../pitchsafe ./pitchsafe)
+target_link_libraries(melonDS-lib pitchsafe)
+
 add_library(
         melonDS-android-frontend
 

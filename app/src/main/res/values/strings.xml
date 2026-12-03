@@ -243,6 +243,8 @@
     <string name="volume">Volume</string>
     <string name="volume_percentage">%1$d%%</string>
     <string name="audio_latency">Audio latency</string>
+    <string name="audio_pitch_safe">Preserve pitch during fast-forward</string>
+    <string name="audio_pitch_safe_summary">Prevents audio pitch distortion when fast-forwarding.</string>
     <string name="microphone_source">Microphone source</string>
     <string name="controller_layout">Controller layout</string>
     <string name="category_save_files">Save Files</string>

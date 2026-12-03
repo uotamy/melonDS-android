@@ -1,0 +1,21 @@
+PitchSafe Shared Audio Time-Stretching Library
+=================================================
+
+1. SoundTouch Audio Processing Library (pitchsafe/soundtouch/)
+   Copyright (c) Olli Parviainen
+   Licensed under the GNU Lesser General Public License, version 2.1 (LGPL-2.1).
+   License text URL: https://www.gnu.org/licenses/old-licenses/lgpl-2.1.html
+
+   In accordance with LGPL-2.1:
+   - SoundTouch sources in pitchsafe/soundtouch/ are built with integer samples
+     (SOUNDTOUCH_INTEGER_SAMPLES=1) and x86 SIMD disabled
+     (SOUNDTOUCH_DISABLE_X86_OPTIMIZATIONS=1).
+   - This library is distributed in the hope that it will be useful,
+     but WITHOUT ANY WARRANTY; without even the implied warranty of
+     MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+     Lesser General Public License v2.1 for more details.
+
+2. PitchSafe Wrapper (pitchsafe/include/, pitchsafe/src/)
+   Copyright (c) melonDS-android / pitchsafe contributors
+   Licensed under GNU General Public License v3.0 or later (GPL-3.0-or-later) /
+   compatible with LGPL-2.1+ and GPLv3.
