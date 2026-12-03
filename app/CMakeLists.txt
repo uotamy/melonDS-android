@@ -10,6 +10,7 @@ add_subdirectory(${CORE-LIB} ./melonDS-android-lib)
 include_directories(${CORE-LIB}/src/android)
 
 add_subdirectory(../pitchsafe ./pitchsafe)
+cmake_policy(SET CMP0079 NEW)
 target_link_libraries(melonDS-lib pitchsafe)
 
 add_library(
