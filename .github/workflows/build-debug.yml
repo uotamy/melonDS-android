@@ -17,11 +17,14 @@ jobs:
           distribution: zulu
           cache: gradle
 
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+
       - name: Install Android SDK packages
         run: |
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDKMANAGER" --licenses > /dev/null
-          "$SDKMANAGER" "platforms;android-37" "build-tools;37.0.0" "cmake;3.22.1" "ndk;28.0.13004108"
+          "$SDKMANAGER" "platforms;android-37" "cmake;3.22.1" "ndk;28.0.13004108"
 
       - name: Build debug APK
         run: |
