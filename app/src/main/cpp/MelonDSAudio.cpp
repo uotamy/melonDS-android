@@ -30,6 +30,7 @@ bool currentFastForwardEnabled = false;
 float currentFastForwardMultiplier = 1.0f;
 bool lastAppliedStretching = false;
 float lastAppliedSpeed = 1.0f;
+bool lastAppliedLight = false;
 
 std::deque<melonDS::s16> stretchedPcmQueue;
 std::vector<melonDS::s16> drainScratchBuffer;
@@ -43,7 +44,7 @@ void clearPitchSafeBuffersLocked()
     hasLastDrainTime = false;
 }
 
-void syncPitchSafeConfigLocked(bool soundEnabled, bool pitchSafeEnabled)
+void syncPitchSafeConfigLocked(bool soundEnabled, bool pitchSafeEnabled, bool pitchSafeLightEnabled)
 {
     if (!pitchSafeProcessor.isInitialized())
     {
@@ -55,6 +56,11 @@ void syncPitchSafeConfigLocked(bool soundEnabled, bool pitchSafeEnabled)
         : 1.0f;
     const bool lockEnabled = soundEnabled && pitchSafeEnabled;
 
+    // Light mode reconfigures SoundTouch (rate/preset) and resets its state
+    // inside the processor; a toggle must also drop already-queued output.
+    const bool lightChanged = pitchSafeLightEnabled != lastAppliedLight;
+    pitchSafeProcessor.setLightEnabled(pitchSafeLightEnabled);
+
     pitchSafeProcessor.setSpeed(effectiveSpeed, lockEnabled);
     const bool nextStretching = pitchSafeProcessor.isStretchingEnabled();
 
@@ -64,13 +70,14 @@ void syncPitchSafeConfigLocked(bool soundEnabled, bool pitchSafeEnabled)
             (effectiveSpeed > 0.0f && std::fabs(effectiveSpeed - lastAppliedSpeed) > 0.01f)
         ));
 
-    if (speedChanged)
+    if (speedChanged || lightChanged)
     {
         clearPitchSafeBuffersLocked();
     }
 
     lastAppliedStretching = nextStretching;
     lastAppliedSpeed = effectiveSpeed;
+    lastAppliedLight = pitchSafeLightEnabled;
     pitchSafeStretchingActive.store(nextStretching, std::memory_order_release);
 }
 } // namespace
@@ -318,9 +325,10 @@ namespace MelonDSAndroid
             currentFastForwardEnabled = false;
             lastAppliedStretching = false;
             lastAppliedSpeed = 1.0f;
+            lastAppliedLight = false;
             pitchSafeProcessor.init(kAudioSampleRate, kAudioChannels, pitchsafe::PitchSafePreset::lowLatencyGame());
             clearPitchSafeBuffersLocked();
-            syncPitchSafeConfigLocked(audioSettings.soundEnabled, audioSettings.pitchSafeEnabled);
+            syncPitchSafeConfigLocked(audioSettings.soundEnabled, audioSettings.pitchSafeEnabled, audioSettings.pitchSafeLightEnabled);
         }
 
         if (audioSettings.soundEnabled)
@@ -359,7 +367,7 @@ namespace MelonDSAndroid
 
         {
             std::lock_guard<std::mutex> lock(pitchSafeMutex);
-            syncPitchSafeConfigLocked(audioSettings.soundEnabled, audioSettings.pitchSafeEnabled);
+            syncPitchSafeConfigLocked(audioSettings.soundEnabled, audioSettings.pitchSafeEnabled, audioSettings.pitchSafeLightEnabled);
         }
     }
 
@@ -419,7 +427,7 @@ namespace MelonDSAndroid
         std::lock_guard<std::mutex> lock(pitchSafeMutex);
         currentFastForwardEnabled = enabled;
         currentFastForwardMultiplier = multiplier;
-        syncPitchSafeConfigLocked(currentAudioSettings.soundEnabled, currentAudioSettings.pitchSafeEnabled);
+        syncPitchSafeConfigLocked(currentAudioSettings.soundEnabled, currentAudioSettings.pitchSafeEnabled, currentAudioSettings.pitchSafeLightEnabled);
     }
 
     bool isPitchSafeStretchingActive()

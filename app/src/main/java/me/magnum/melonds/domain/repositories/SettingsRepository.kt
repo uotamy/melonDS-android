@@ -45,6 +45,7 @@ interface SettingsRepository {
 
     fun isSoundEnabled(): Boolean
     fun isPitchSafeEnabled(): Boolean
+    fun isPitchSafeLightEnabled(): Boolean
     fun getAudioLatency(): AudioLatency
     fun getMicSource(): MicSource
 

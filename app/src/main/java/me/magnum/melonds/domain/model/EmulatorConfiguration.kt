@@ -27,6 +27,7 @@ data class EmulatorConfiguration(
         val audioLatency: AudioLatency,
         val micSource: MicSource,
         val pitchSafeEnabled: Boolean,
+        val pitchSafeLightEnabled: Boolean,
         val firmwareConfiguration: FirmwareConfiguration,
         val rendererConfiguration: RendererConfiguration
 )

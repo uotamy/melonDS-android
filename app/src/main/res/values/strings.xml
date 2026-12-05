@@ -252,6 +252,8 @@
     <string name="audio_latency">Audio latency</string>
     <string name="audio_pitch_safe">Preserve pitch during fast-forward</string>
     <string name="audio_pitch_safe_summary">Prevents audio pitch distortion when fast-forwarding.</string>
+    <string name="audio_pitch_safe_light">Pitchsafe lightweight mode</string>
+    <string name="audio_pitch_safe_light_summary">Reduces the CPU load of pitch preservation by processing audio at half rate with a lighter filter. Audio quality during fast-forward is slightly lower.</string>
     <string name="microphone_source">Microphone source</string>
     <string name="controller_layout">Controller layout</string>
     <string name="category_save_files">Save Files</string>
