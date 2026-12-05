@@ -1,4 +1,4 @@
-name: Build debug APK
+name: Build release APK (2.0.1)
 
 on:
   workflow_dispatch:
@@ -29,14 +29,33 @@ jobs:
           # installed here, AGP downloads the platform itself during the build.
           "$SDKMANAGER" --channel=3 "platforms;android-37" || true
 
-      - name: Build debug APK
+      # CI-only signing: the upstream release workflow injects the real
+      # keystore from secrets into local.properties. We do the same, but with
+      # a freshly generated standard Android debug keystore. Signing does not
+      # affect code or speed; no tracked app sources are modified.
+      - name: Prepare CI signing keystore
+        run: |
+          keytool -genkeypair -v \
+            -keystore "$GITHUB_WORKSPACE/keystore.jks" \
+            -storepass android -keypass android \
+            -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+          {
+            echo "sdk.dir=$ANDROID_HOME"
+            echo "MELONDS_KEYSTORE=$GITHUB_WORKSPACE/keystore.jks"
+            echo "MELONDS_KEYSTORE_PASSWORD=android"
+            echo "MELONDS_KEY_ALIAS=androiddebugkey"
+            echo "MELONDS_KEY_PASSWORD=android"
+          } > local.properties
+
+      - name: Build release APK
         run: |
           chmod +x ./gradlew
-          ./gradlew :app:assembleGitHubProdDebug --no-daemon
+          ./gradlew :app:assembleGitHubProdRelease --no-daemon
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: melonds-android-debug-apk
-          path: app/build/outputs/apk/**/debug/*.apk
+          name: melonds-2.0.1-release-apk
+          path: app/build/outputs/apk/gitHubProd/release/app-gitHub-prod-release.apk
           if-no-files-found: error
