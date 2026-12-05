@@ -1,6 +1,7 @@
 #ifndef PITCHSAFE_PROCESSOR_H
 #define PITCHSAFE_PROCESSOR_H
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -21,6 +22,10 @@ struct PitchSafePreset {
 
     static PitchSafePreset lowLatencyGame() {
         return PitchSafePreset{28, 10, 6, true, true};
+    }
+
+    static PitchSafePreset lightweight() {
+        return PitchSafePreset{20, 8, 6, false, true};
     }
 };
 
@@ -43,6 +48,16 @@ public:
      * @param pitchLock Whether pitch-preserving stretching is enabled.
      */
     void setSpeed(float speed, bool pitchLock);
+
+    /**
+     * Enables or disables lightweight mode. When enabled, PCM is downsampled
+     * to half the external sample rate before SoundTouch processing (with the
+     * cheaper lightweight preset) and upsampled back afterwards, so the
+     * external frame interface of processPcm16() is unchanged. Changing the
+     * mode reconfigures SoundTouch and resets its state.
+     */
+    void setLightEnabled(bool enabled);
+    bool isLightEnabled() const;
 
     bool isInitialized() const;
     bool isStretchingEnabled() const;
@@ -68,6 +83,9 @@ public:
 private:
     void applyPreset();
     void drainSoundTouch(std::vector<int16_t>& outSamples);
+    int internalSampleRate() const;
+    void downsampleToInternal(const int16_t* input, size_t inputFrames);
+    void upsampleToExternal(const int16_t* internal, size_t internalFrames, std::vector<int16_t>& outSamples);
 
     std::unique_ptr<soundtouch::SoundTouch> soundTouch_;
     PitchSafePreset preset_;
@@ -85,7 +103,16 @@ private:
     double accumWallSec_ = 0.0;
     size_t accumInputFrames_ = 0;
 
+    bool lightEnabled_ = false;
+    // Light mode resampling state (frames are stored per channel, up to 8).
+    bool hasPendingFrame_ = false;
+    std::array<int16_t, 8> pendingFrame_{};
+    bool hasUpsamplePrev_ = false;
+    std::array<int16_t, 8> upsamplePrev_{};
+
     std::vector<int16_t> scratchBuffer_;
+    std::vector<int16_t> downsampledBuffer_;
+    std::vector<int16_t> internalOutBuffer_;
 };
 
 } // namespace pitchsafe

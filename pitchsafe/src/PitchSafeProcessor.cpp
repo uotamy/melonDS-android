@@ -37,21 +37,41 @@ void PitchSafeProcessor::init(int sampleRate, int channels, const PitchSafePrese
     reset();
 }
 
+int PitchSafeProcessor::internalSampleRate() const {
+    return lightEnabled_ ? sampleRate_ / 2 : sampleRate_;
+}
+
 void PitchSafeProcessor::applyPreset() {
     if (!soundTouch_) {
         return;
     }
 
-    soundTouch_->setSampleRate(static_cast<unsigned int>(sampleRate_));
+    const PitchSafePreset activePreset = lightEnabled_ ? PitchSafePreset::lightweight() : preset_;
+
+    soundTouch_->setSampleRate(static_cast<unsigned int>(internalSampleRate()));
     soundTouch_->setChannels(static_cast<unsigned int>(channels_));
     soundTouch_->setPitchSemiTones(0.0);
     soundTouch_->setRate(1.0);
     soundTouch_->setTempo(1.0);
-    soundTouch_->setSetting(SETTING_USE_AA_FILTER, preset_.useAaFilter ? 1 : 0);
-    soundTouch_->setSetting(SETTING_USE_QUICKSEEK, preset_.useQuickSeek ? 1 : 0);
-    soundTouch_->setSetting(SETTING_SEQUENCE_MS, preset_.sequenceMs);
-    soundTouch_->setSetting(SETTING_SEEKWINDOW_MS, preset_.seekWindowMs);
-    soundTouch_->setSetting(SETTING_OVERLAP_MS, preset_.overlapMs);
+    soundTouch_->setSetting(SETTING_USE_AA_FILTER, activePreset.useAaFilter ? 1 : 0);
+    soundTouch_->setSetting(SETTING_USE_QUICKSEEK, activePreset.useQuickSeek ? 1 : 0);
+    soundTouch_->setSetting(SETTING_SEQUENCE_MS, activePreset.sequenceMs);
+    soundTouch_->setSetting(SETTING_SEEKWINDOW_MS, activePreset.seekWindowMs);
+    soundTouch_->setSetting(SETTING_OVERLAP_MS, activePreset.overlapMs);
+}
+
+void PitchSafeProcessor::setLightEnabled(bool enabled) {
+    if (lightEnabled_ == enabled) {
+        return;
+    }
+
+    lightEnabled_ = enabled;
+    applyPreset();
+    reset();
+}
+
+bool PitchSafeProcessor::isLightEnabled() const {
+    return lightEnabled_;
 }
 
 void PitchSafeProcessor::setSpeed(float speed, bool pitchLock) {
@@ -100,6 +120,8 @@ void PitchSafeProcessor::reset() {
     lastAppliedTempo_ = 1.0;
     accumWallSec_ = 0.0;
     accumInputFrames_ = 0;
+    hasPendingFrame_ = false;
+    hasUpsamplePrev_ = false;
 }
 
 size_t PitchSafeProcessor::processPcm16(
@@ -145,12 +167,32 @@ size_t PitchSafeProcessor::processPcm16(
         soundTouch_->setTempo(effectiveTempo);
         lastAppliedTempo_ = effectiveTempo;
     }
-    soundTouch_->putSamples(
-        reinterpret_cast<const soundtouch::SAMPLETYPE*>(input),
-        static_cast<unsigned int>(inputFrames)
-    );
 
-    drainSoundTouch(outSamples);
+    if (!lightEnabled_) {
+        soundTouch_->putSamples(
+            reinterpret_cast<const soundtouch::SAMPLETYPE*>(input),
+            static_cast<unsigned int>(inputFrames)
+        );
+
+        drainSoundTouch(outSamples);
+    } else {
+        downsampleToInternal(input, inputFrames);
+        if (!downsampledBuffer_.empty()) {
+            soundTouch_->putSamples(
+                reinterpret_cast<const soundtouch::SAMPLETYPE*>(downsampledBuffer_.data()),
+                static_cast<unsigned int>(downsampledBuffer_.size() / static_cast<size_t>(channels_))
+            );
+        }
+
+        internalOutBuffer_.clear();
+        drainSoundTouch(internalOutBuffer_);
+        upsampleToExternal(
+            internalOutBuffer_.data(),
+            internalOutBuffer_.size() / static_cast<size_t>(channels_),
+            outSamples
+        );
+    }
+
     return outSamples.size() / static_cast<size_t>(channels_);
 }
 
@@ -161,8 +203,74 @@ size_t PitchSafeProcessor::flush(std::vector<int16_t>& outSamples) {
     }
 
     soundTouch_->flush();
-    drainSoundTouch(outSamples);
+    if (!lightEnabled_) {
+        drainSoundTouch(outSamples);
+    } else {
+        internalOutBuffer_.clear();
+        drainSoundTouch(internalOutBuffer_);
+        upsampleToExternal(
+            internalOutBuffer_.data(),
+            internalOutBuffer_.size() / static_cast<size_t>(channels_),
+            outSamples
+        );
+    }
     return outSamples.size() / static_cast<size_t>(channels_);
+}
+
+void PitchSafeProcessor::downsampleToInternal(const int16_t* input, size_t inputFrames) {
+    downsampledBuffer_.clear();
+    const size_t channels = static_cast<size_t>(channels_);
+    size_t frameIndex = 0;
+
+    auto appendAveragedFrame = [&](const int16_t* a, const int16_t* b) {
+        for (size_t ch = 0; ch < channels; ++ch) {
+            const int32_t sum = static_cast<int32_t>(a[ch]) + static_cast<int32_t>(b[ch]);
+            downsampledBuffer_.push_back(static_cast<int16_t>(sum / 2));
+        }
+    };
+
+    if (hasPendingFrame_) {
+        appendAveragedFrame(pendingFrame_.data(), input);
+        hasPendingFrame_ = false;
+        frameIndex = 1;
+    }
+
+    for (; frameIndex + 1 < inputFrames; frameIndex += 2) {
+        appendAveragedFrame(input + frameIndex * channels, input + (frameIndex + 1) * channels);
+    }
+
+    if (frameIndex < inputFrames) {
+        const int16_t* last = input + frameIndex * channels;
+        std::copy(last, last + channels, pendingFrame_.begin());
+        hasPendingFrame_ = true;
+    }
+}
+
+void PitchSafeProcessor::upsampleToExternal(
+    const int16_t* internal,
+    size_t internalFrames,
+    std::vector<int16_t>& outSamples
+) {
+    const size_t channels = static_cast<size_t>(channels_);
+
+    for (size_t i = 0; i < internalFrames; ++i) {
+        const int16_t* frame = internal + i * channels;
+        if (!hasUpsamplePrev_) {
+            std::copy(frame, frame + channels, upsamplePrev_.begin());
+            hasUpsamplePrev_ = true;
+            continue;
+        }
+
+        // Emit the held-back previous frame, then the interpolated midpoint
+        // between it and the current frame. The current frame becomes the
+        // new held-back frame, keeping interpolation continuous across calls.
+        outSamples.insert(outSamples.end(), upsamplePrev_.begin(), upsamplePrev_.begin() + channels);
+        for (size_t ch = 0; ch < channels; ++ch) {
+            const int32_t sum = static_cast<int32_t>(upsamplePrev_[ch]) + static_cast<int32_t>(frame[ch]);
+            outSamples.push_back(static_cast<int16_t>(sum / 2));
+        }
+        std::copy(frame, frame + channels, upsamplePrev_.begin());
+    }
 }
 
 void PitchSafeProcessor::drainSoundTouch(std::vector<int16_t>& outSamples) {

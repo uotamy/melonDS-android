@@ -170,6 +170,7 @@ class SharedPreferencesSettingsRepository(
             audioLatency = AudioLatency.LOW,
             micSource = getMicSource(),
             pitchSafeEnabled = isPitchSafeEnabled(),
+            pitchSafeLightEnabled = isPitchSafeLightEnabled(),
             firmwareConfiguration = getFirmwareConfiguration(),
             rendererConfiguration = renderConfigurationFlow.first(),
         )
@@ -346,6 +347,10 @@ class SharedPreferencesSettingsRepository(
 
     override fun isPitchSafeEnabled(): Boolean {
         return preferences.getBoolean("audio_pitch_safe", true)
+    }
+
+    override fun isPitchSafeLightEnabled(): Boolean {
+        return preferences.getBoolean("audio_pitch_safe_light", false)
     }
 
     private fun getRewindPeriod(): Int {

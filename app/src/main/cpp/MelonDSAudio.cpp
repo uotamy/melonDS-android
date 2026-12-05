@@ -180,6 +180,7 @@ bool currentFastForwardEnabled = false;
 float currentFastForwardMultiplier = 1.0f;
 FastForwardAudioMode lastAppliedMode = FastForwardAudioMode::Passthrough;
 float lastAppliedSpeed = 1.0f;
+bool lastAppliedLight = false;
 
 PcmRingBuffer rawInputRing;
 double rawWallSecAccum = 0.0;
@@ -188,6 +189,7 @@ bool workerResetRequested = false;
 uint64_t workerTargetEpoch = 1;
 float workerTargetSpeed = 1.0f;
 bool workerTargetPitchLock = false;
+bool workerTargetLight = false;
 
 PcmRingBuffer stretchedOutputRing;
 uint64_t outputEpoch = 1;
@@ -210,6 +212,7 @@ void pitchSafeWorkerLoop()
         uint64_t jobEpoch = 0;
         float jobSpeed = 1.0f;
         bool jobPitchLock = false;
+        bool jobLight = false;
         bool needReset = false;
         double elapsedWall = 0.0;
         size_t frames = 0;
@@ -229,6 +232,7 @@ void pitchSafeWorkerLoop()
             jobEpoch = workerTargetEpoch;
             jobSpeed = workerTargetSpeed;
             jobPitchLock = workerTargetPitchLock;
+            jobLight = workerTargetLight;
             needReset = workerResetRequested;
             workerResetRequested = false;
 
@@ -248,6 +252,9 @@ void pitchSafeWorkerLoop()
 
         if (needReset || jobEpoch != localEpoch)
         {
+            // setLightEnabled() reconfigures SoundTouch (rate/preset) and
+            // resets its state when the mode actually changes.
+            workerProcessor.setLightEnabled(jobLight);
             workerProcessor.setSpeed(jobSpeed, jobPitchLock);
             workerProcessor.reset();
             localEpoch = jobEpoch;
@@ -333,14 +340,19 @@ void stopPitchSafeWorkerLocked()
     pitchSafeWorkerThread.join();
 }
 
-void resetAudioPipelinesLocked(FastForwardAudioMode nextMode, float effectiveSpeed, bool forceReset)
+void resetAudioPipelinesLocked(FastForwardAudioMode nextMode, float effectiveSpeed, bool pitchSafeLightEnabled, bool forceReset)
 {
     const bool speedChanged = (nextMode == FastForwardAudioMode::PitchSafe) && (
         (effectiveSpeed <= 0.0f) != (lastAppliedSpeed <= 0.0f) ||
         (effectiveSpeed > 0.0f && std::fabs(effectiveSpeed - lastAppliedSpeed) > 0.01f)
     );
+    // Toggling lightweight mode while PitchSafe is running must reset the
+    // pipelines so the worker reconfigures the processor and queued output
+    // produced with the old configuration is dropped.
+    const bool lightChanged = (nextMode == FastForwardAudioMode::PitchSafe) &&
+        (pitchSafeLightEnabled != lastAppliedLight);
 
-    if (!forceReset && nextMode == lastAppliedMode && !speedChanged)
+    if (!forceReset && nextMode == lastAppliedMode && !speedChanged && !lightChanged)
     {
         return;
     }
@@ -355,6 +367,7 @@ void resetAudioPipelinesLocked(FastForwardAudioMode nextMode, float effectiveSpe
         workerTargetEpoch = newEpoch;
         workerTargetSpeed = effectiveSpeed;
         workerTargetPitchLock = pitchLock;
+        workerTargetLight = pitchSafeLightEnabled;
         workerResetRequested = true;
     }
     {
@@ -366,11 +379,12 @@ void resetAudioPipelinesLocked(FastForwardAudioMode nextMode, float effectiveSpe
     hasLastDrainTime = false;
     lastAppliedMode = nextMode;
     lastAppliedSpeed = effectiveSpeed;
+    lastAppliedLight = pitchSafeLightEnabled;
     ffAudioMode.store(static_cast<int>(nextMode), std::memory_order_release);
     workerCv.notify_one();
 }
 
-void syncFastForwardAudioLocked(bool soundEnabled, bool pitchSafeEnabled, bool forceReset = false)
+void syncFastForwardAudioLocked(bool soundEnabled, bool pitchSafeEnabled, bool pitchSafeLightEnabled, bool forceReset = false)
 {
     const bool hasFixedTarget = currentFastForwardMultiplier > 0.0f;
     const float effectiveSpeed = currentFastForwardEnabled
@@ -387,7 +401,7 @@ void syncFastForwardAudioLocked(bool soundEnabled, bool pitchSafeEnabled, bool f
             : FastForwardAudioMode::AntiCrackleBypass;
     }
 
-    resetAudioPipelinesLocked(nextMode, effectiveSpeed, forceReset);
+    resetAudioPipelinesLocked(nextMode, effectiveSpeed, pitchSafeLightEnabled, forceReset);
 }
 } // namespace
 
@@ -634,8 +648,9 @@ namespace MelonDSAndroid
             currentFastForwardEnabled = false;
             lastAppliedMode = FastForwardAudioMode::Passthrough;
             lastAppliedSpeed = 1.0f;
+            lastAppliedLight = false;
             startPitchSafeWorkerLocked();
-            syncFastForwardAudioLocked(audioSettings.soundEnabled, audioSettings.pitchSafeEnabled, true);
+            syncFastForwardAudioLocked(audioSettings.soundEnabled, audioSettings.pitchSafeEnabled, audioSettings.pitchSafeLightEnabled, true);
         }
 
         if (audioSettings.soundEnabled)
@@ -674,7 +689,7 @@ namespace MelonDSAndroid
 
         {
             std::lock_guard<std::mutex> lock(controlMutex);
-            syncFastForwardAudioLocked(audioSettings.soundEnabled, audioSettings.pitchSafeEnabled);
+            syncFastForwardAudioLocked(audioSettings.soundEnabled, audioSettings.pitchSafeEnabled, audioSettings.pitchSafeLightEnabled);
         }
     }
 
@@ -685,7 +700,7 @@ namespace MelonDSAndroid
             outputCallback->activeInstance = activeInstance;
 
         std::lock_guard<std::mutex> lock(controlMutex);
-        syncFastForwardAudioLocked(currentAudioSettings.soundEnabled, currentAudioSettings.pitchSafeEnabled, true);
+        syncFastForwardAudioLocked(currentAudioSettings.soundEnabled, currentAudioSettings.pitchSafeEnabled, currentAudioSettings.pitchSafeLightEnabled, true);
     }
 
     void cleanupAudio()
@@ -695,7 +710,7 @@ namespace MelonDSAndroid
 
         std::lock_guard<std::mutex> lock(controlMutex);
         currentFastForwardEnabled = false;
-        syncFastForwardAudioLocked(false, false, true);
+        syncFastForwardAudioLocked(false, false, false, true);
         stopPitchSafeWorkerLocked();
     }
 
@@ -716,13 +731,13 @@ namespace MelonDSAndroid
             micInputStream->requestStop();
 
         std::lock_guard<std::mutex> lock(controlMutex);
-        syncFastForwardAudioLocked(currentAudioSettings.soundEnabled, currentAudioSettings.pitchSafeEnabled, true);
+        syncFastForwardAudioLocked(currentAudioSettings.soundEnabled, currentAudioSettings.pitchSafeEnabled, currentAudioSettings.pitchSafeLightEnabled, true);
     }
 
     void resetAudio()
     {
         std::lock_guard<std::mutex> lock(controlMutex);
-        syncFastForwardAudioLocked(currentAudioSettings.soundEnabled, currentAudioSettings.pitchSafeEnabled, true);
+        syncFastForwardAudioLocked(currentAudioSettings.soundEnabled, currentAudioSettings.pitchSafeEnabled, currentAudioSettings.pitchSafeLightEnabled, true);
     }
 
     void setFastForwardSpeedState(bool enabled, float multiplier)
@@ -730,7 +745,7 @@ namespace MelonDSAndroid
         std::lock_guard<std::mutex> lock(controlMutex);
         currentFastForwardEnabled = enabled;
         currentFastForwardMultiplier = multiplier;
-        syncFastForwardAudioLocked(currentAudioSettings.soundEnabled, currentAudioSettings.pitchSafeEnabled);
+        syncFastForwardAudioLocked(currentAudioSettings.soundEnabled, currentAudioSettings.pitchSafeEnabled, currentAudioSettings.pitchSafeLightEnabled);
     }
 
     bool isFastForwardAudioActive()

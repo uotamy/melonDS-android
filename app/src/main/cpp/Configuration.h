@@ -37,6 +37,7 @@ struct AudioSettings
     int audioLatency;
     int micSource;
     bool pitchSafeEnabled;
+    bool pitchSafeLightEnabled;
 };
 
 struct SdCardSettings

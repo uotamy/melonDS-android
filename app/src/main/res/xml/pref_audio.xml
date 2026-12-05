@@ -17,6 +17,14 @@
             app:iconSpaceReserved="false"
             android:defaultValue="true" />
 
+    <SwitchPreference
+            android:key="audio_pitch_safe_light"
+            android:title="@string/audio_pitch_safe_light"
+            android:summary="@string/audio_pitch_safe_light_summary"
+            android:dependency="audio_pitch_safe"
+            app:iconSpaceReserved="false"
+            android:defaultValue="false" />
+
     <ListPreference
             android:key="audio_interpolation"
             android:title="@string/interpolation"
