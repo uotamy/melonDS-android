@@ -2,6 +2,9 @@
 
 name: melonDS Android Nightly Build
 
+permissions:
+  contents: write
+
 # Controls when the action will run.
 on:
   # Triggers the workflow on push to any branch
