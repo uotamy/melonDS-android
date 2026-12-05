@@ -13,14 +13,14 @@ class SoundTouch;
 namespace pitchsafe {
 
 struct PitchSafePreset {
-    int sequenceMs = 32;
-    int seekWindowMs = 12;
-    int overlapMs = 8;
+    int sequenceMs = 28;
+    int seekWindowMs = 10;
+    int overlapMs = 6;
     bool useAaFilter = true;
     bool useQuickSeek = true;
 
     static PitchSafePreset lowLatencyGame() {
-        return PitchSafePreset{32, 12, 8, true, true};
+        return PitchSafePreset{28, 10, 6, true, true};
     }
 };
 
@@ -81,6 +81,7 @@ private:
     bool stretchingEnabled_ = false;
 
     double emaSpeed_ = 1.0;
+    double lastAppliedTempo_ = 1.0;
     double accumWallSec_ = 0.0;
     size_t accumInputFrames_ = 0;
 

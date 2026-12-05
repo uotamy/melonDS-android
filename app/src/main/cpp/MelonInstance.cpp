@@ -358,7 +358,7 @@ u32 MelonInstance::runFrame()
     }
 
     u32 nLines = nds->RunFrame();
-    if (MelonDSAndroid::isPitchSafeStretchingActive())
+    if (MelonDSAndroid::isFastForwardAudioActive())
     {
         MelonDSAndroid::processEmulatorAudio(*this);
     }

@@ -8,9 +8,10 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
-#include <deque>
 #include <mutex>
+#include <thread>
 #include <vector>
 
 #define MIC_BUFFER_SIZE 2048
@@ -19,59 +20,374 @@ namespace
 {
 constexpr int kAudioSampleRate = 48000;
 constexpr int kAudioChannels = 2;
-constexpr size_t kMaxStretchedBufferFrames = 48000; // 1.0s stereo cap to prevent unbounded drift
+constexpr size_t kRawInputCapacityFrames = 24000;       // 0.5s raw buffer for worker
+constexpr size_t kStretchedCapacityFrames = 48000;      // 1.0s stretched ring capacity
+constexpr size_t kMaxStretchedBufferFrames = 16384;     // ~0.34s soft cap during FF
+constexpr size_t kTargetStretchedBufferFrames = 8192;   // ~0.17s target after overflow trim
+constexpr size_t kMaxBypassBufferFrames = 2880;         // 60ms cap when PitchSafe is OFF
+constexpr size_t kTargetBypassBufferFrames = 1440;      // 30ms target after crossfade skip
+constexpr size_t kCrossfadeFrames = 128;                // ~2.6ms anti-crackle crossfade
 constexpr int kDrainChunkFrames = 2048;
 
-std::mutex pitchSafeMutex;
-pitchsafe::PitchSafeProcessor pitchSafeProcessor;
-std::atomic<bool> pitchSafeStretchingActive{false};
+enum class FastForwardAudioMode : int
+{
+    Passthrough = 0,
+    PitchSafe = 1,
+    AntiCrackleBypass = 2,
+};
+
+struct PcmRingBuffer
+{
+    std::vector<melonDS::s16> data;
+    size_t capacityFrames = 0;
+    size_t readFrame = 0;
+    size_t writeFrame = 0;
+    size_t countFrames = 0;
+    int channels = kAudioChannels;
+
+    void init(size_t maxFrames, int numChannels)
+    {
+        channels = numChannels;
+        capacityFrames = maxFrames;
+        data.assign(maxFrames * static_cast<size_t>(numChannels), 0);
+        clear();
+    }
+
+    void clear()
+    {
+        readFrame = 0;
+        writeFrame = 0;
+        countFrames = 0;
+    }
+
+    size_t sizeFrames() const
+    {
+        return countFrames;
+    }
+
+    void discardFrames(size_t frames)
+    {
+        const size_t toDrop = std::min(frames, countFrames);
+        readFrame = (readFrame + toDrop) % capacityFrames;
+        countFrames -= toDrop;
+    }
+
+    void pushFrames(const melonDS::s16* src, size_t frames)
+    {
+        if (frames == 0 || capacityFrames == 0 || src == nullptr)
+        {
+            return;
+        }
+        if (frames >= capacityFrames)
+        {
+            src += (frames - capacityFrames) * static_cast<size_t>(channels);
+            frames = capacityFrames;
+            clear();
+        }
+        else if (countFrames + frames > capacityFrames)
+        {
+            discardFrames((countFrames + frames) - capacityFrames);
+        }
+
+        const size_t firstFrames = std::min(frames, capacityFrames - writeFrame);
+        std::memcpy(
+            data.data() + writeFrame * static_cast<size_t>(channels),
+            src,
+            firstFrames * static_cast<size_t>(channels) * sizeof(melonDS::s16)
+        );
+        const size_t remainingFrames = frames - firstFrames;
+        if (remainingFrames > 0)
+        {
+            std::memcpy(
+                data.data(),
+                src + firstFrames * static_cast<size_t>(channels),
+                remainingFrames * static_cast<size_t>(channels) * sizeof(melonDS::s16)
+            );
+        }
+        writeFrame = (writeFrame + frames) % capacityFrames;
+        countFrames += frames;
+    }
+
+    size_t popFrames(melonDS::s16* dst, size_t maxFrames)
+    {
+        const size_t toRead = std::min(maxFrames, countFrames);
+        if (toRead == 0)
+        {
+            return 0;
+        }
+
+        const size_t firstFrames = std::min(toRead, capacityFrames - readFrame);
+        if (dst != nullptr)
+        {
+            std::memcpy(
+                dst,
+                data.data() + readFrame * static_cast<size_t>(channels),
+                firstFrames * static_cast<size_t>(channels) * sizeof(melonDS::s16)
+            );
+            const size_t remainingFrames = toRead - firstFrames;
+            if (remainingFrames > 0)
+            {
+                std::memcpy(
+                    dst + firstFrames * static_cast<size_t>(channels),
+                    data.data(),
+                    remainingFrames * static_cast<size_t>(channels) * sizeof(melonDS::s16)
+                );
+            }
+        }
+        readFrame = (readFrame + toRead) % capacityFrames;
+        countFrames -= toRead;
+        return toRead;
+    }
+
+    void trimWithCrossfade(size_t targetFrames, size_t fadeFrames)
+    {
+        if (countFrames <= targetFrames || capacityFrames == 0)
+        {
+            return;
+        }
+        const size_t dropFrames = countFrames - targetFrames;
+        if (dropFrames >= fadeFrames && targetFrames >= fadeFrames && fadeFrames > 0)
+        {
+            const int32_t denom = static_cast<int32_t>(fadeFrames);
+            for (size_t i = 0; i < fadeFrames; ++i)
+            {
+                const size_t oldIdx = ((readFrame + i) % capacityFrames) * static_cast<size_t>(channels);
+                const size_t newIdx = ((readFrame + dropFrames + i) % capacityFrames) * static_cast<size_t>(channels);
+                const int32_t wNew = static_cast<int32_t>(i);
+                const int32_t wOld = denom - wNew;
+                for (int ch = 0; ch < channels; ++ch)
+                {
+                    const int32_t mixed = (static_cast<int32_t>(data[oldIdx + ch]) * wOld +
+                                           static_cast<int32_t>(data[newIdx + ch]) * wNew) / denom;
+                    data[newIdx + ch] = static_cast<melonDS::s16>(mixed);
+                }
+            }
+        }
+        discardFrames(dropFrames);
+    }
+};
+
+std::mutex controlMutex;
+std::mutex rawMutex;
+std::mutex outputMutex;
+std::condition_variable workerCv;
+std::thread pitchSafeWorkerThread;
+
+std::atomic<int> ffAudioMode{static_cast<int>(FastForwardAudioMode::Passthrough)};
+std::atomic<uint64_t> activeEpoch{1};
 
 bool currentFastForwardEnabled = false;
 float currentFastForwardMultiplier = 1.0f;
-bool lastAppliedStretching = false;
+FastForwardAudioMode lastAppliedMode = FastForwardAudioMode::Passthrough;
 float lastAppliedSpeed = 1.0f;
 
-std::deque<melonDS::s16> stretchedPcmQueue;
-std::vector<melonDS::s16> drainScratchBuffer;
-std::vector<melonDS::s16> stretchedScratchBuffer;
+PcmRingBuffer rawInputRing;
+double rawWallSecAccum = 0.0;
+bool workerStop = false;
+bool workerResetRequested = false;
+uint64_t workerTargetEpoch = 1;
+float workerTargetSpeed = 1.0f;
+bool workerTargetPitchLock = false;
+
+PcmRingBuffer stretchedOutputRing;
+uint64_t outputEpoch = 1;
+
+// Emulation-thread-only scratch state
+std::vector<melonDS::s16> emulationDrainScratch;
 bool hasLastDrainTime = false;
 std::chrono::steady_clock::time_point lastDrainTime;
 
-void clearPitchSafeBuffersLocked()
+void pitchSafeWorkerLoop()
 {
-    stretchedPcmQueue.clear();
-    hasLastDrainTime = false;
+    pitchsafe::PitchSafeProcessor workerProcessor;
+    workerProcessor.init(kAudioSampleRate, kAudioChannels, pitchsafe::PitchSafePreset::lowLatencyGame());
+    std::vector<melonDS::s16> workerInputScratch;
+    std::vector<melonDS::s16> workerOutputScratch;
+    uint64_t localEpoch = 0;
+
+    while (true)
+    {
+        uint64_t jobEpoch = 0;
+        float jobSpeed = 1.0f;
+        bool jobPitchLock = false;
+        bool needReset = false;
+        double elapsedWall = 0.0;
+        size_t frames = 0;
+
+        {
+            std::unique_lock<std::mutex> lock(rawMutex);
+            workerCv.wait(lock, [] {
+                return workerStop || workerResetRequested ||
+                       (workerTargetPitchLock && rawInputRing.sizeFrames() > 0);
+            });
+
+            if (workerStop)
+            {
+                break;
+            }
+
+            jobEpoch = workerTargetEpoch;
+            jobSpeed = workerTargetSpeed;
+            jobPitchLock = workerTargetPitchLock;
+            needReset = workerResetRequested;
+            workerResetRequested = false;
+
+            if (jobPitchLock && rawInputRing.sizeFrames() > 0)
+            {
+                frames = rawInputRing.sizeFrames();
+                workerInputScratch.resize(frames * kAudioChannels);
+                rawInputRing.popFrames(workerInputScratch.data(), frames);
+                elapsedWall = rawWallSecAccum;
+                rawWallSecAccum = 0.0;
+            }
+            else
+            {
+                rawWallSecAccum = 0.0;
+            }
+        }
+
+        if (needReset || jobEpoch != localEpoch)
+        {
+            workerProcessor.setSpeed(jobSpeed, jobPitchLock);
+            workerProcessor.reset();
+            localEpoch = jobEpoch;
+        }
+
+        if (!jobPitchLock || frames == 0)
+        {
+            continue;
+        }
+
+        if (jobEpoch != activeEpoch.load(std::memory_order_acquire))
+        {
+            continue;
+        }
+
+        size_t currentBuffered = 0;
+        {
+            std::lock_guard<std::mutex> outLock(outputMutex);
+            if (outputEpoch == jobEpoch)
+            {
+                currentBuffered = stretchedOutputRing.sizeFrames();
+            }
+        }
+
+        const size_t stretchedFrames = workerProcessor.processPcm16(
+            workerInputScratch.data(),
+            frames,
+            elapsedWall,
+            currentBuffered,
+            workerOutputScratch
+        );
+
+        if (stretchedFrames > 0 && jobEpoch == activeEpoch.load(std::memory_order_acquire))
+        {
+            std::lock_guard<std::mutex> outLock(outputMutex);
+            if (outputEpoch == jobEpoch)
+            {
+                stretchedOutputRing.pushFrames(workerOutputScratch.data(), stretchedFrames);
+                if (stretchedOutputRing.sizeFrames() > kMaxStretchedBufferFrames)
+                {
+                    stretchedOutputRing.trimWithCrossfade(kTargetStretchedBufferFrames, kCrossfadeFrames);
+                }
+            }
+        }
+    }
 }
 
-void syncPitchSafeConfigLocked(bool soundEnabled, bool pitchSafeEnabled)
+void startPitchSafeWorkerLocked()
 {
-    if (!pitchSafeProcessor.isInitialized())
+    if (pitchSafeWorkerThread.joinable())
     {
-        pitchSafeProcessor.init(kAudioSampleRate, kAudioChannels, pitchsafe::PitchSafePreset::lowLatencyGame());
+        return;
     }
 
-    const float effectiveSpeed = currentFastForwardEnabled
-        ? (currentFastForwardMultiplier > 0.0f ? currentFastForwardMultiplier : -1.0f)
-        : 1.0f;
-    const bool lockEnabled = soundEnabled && pitchSafeEnabled;
-
-    pitchSafeProcessor.setSpeed(effectiveSpeed, lockEnabled);
-    const bool nextStretching = pitchSafeProcessor.isStretchingEnabled();
-
-    const bool speedChanged = (nextStretching != lastAppliedStretching) ||
-        (nextStretching && (
-            (effectiveSpeed <= 0.0f) != (lastAppliedSpeed <= 0.0f) ||
-            (effectiveSpeed > 0.0f && std::fabs(effectiveSpeed - lastAppliedSpeed) > 0.01f)
-        ));
-
-    if (speedChanged)
+    if (rawInputRing.capacityFrames == 0)
     {
-        clearPitchSafeBuffersLocked();
+        rawInputRing.init(kRawInputCapacityFrames, kAudioChannels);
+    }
+    if (stretchedOutputRing.capacityFrames == 0)
+    {
+        stretchedOutputRing.init(kStretchedCapacityFrames, kAudioChannels);
     }
 
-    lastAppliedStretching = nextStretching;
+    {
+        std::lock_guard<std::mutex> rawLock(rawMutex);
+        workerStop = false;
+    }
+    pitchSafeWorkerThread = std::thread(pitchSafeWorkerLoop);
+}
+
+void stopPitchSafeWorkerLocked()
+{
+    if (!pitchSafeWorkerThread.joinable())
+    {
+        return;
+    }
+
+    {
+        std::lock_guard<std::mutex> rawLock(rawMutex);
+        workerStop = true;
+    }
+    workerCv.notify_all();
+    pitchSafeWorkerThread.join();
+}
+
+void resetAudioPipelinesLocked(FastForwardAudioMode nextMode, float effectiveSpeed, bool forceReset)
+{
+    const bool speedChanged = (nextMode == FastForwardAudioMode::PitchSafe) && (
+        (effectiveSpeed <= 0.0f) != (lastAppliedSpeed <= 0.0f) ||
+        (effectiveSpeed > 0.0f && std::fabs(effectiveSpeed - lastAppliedSpeed) > 0.01f)
+    );
+
+    if (!forceReset && nextMode == lastAppliedMode && !speedChanged)
+    {
+        return;
+    }
+
+    const uint64_t newEpoch = activeEpoch.fetch_add(1, std::memory_order_acq_rel) + 1;
+    const bool pitchLock = (nextMode == FastForwardAudioMode::PitchSafe);
+
+    {
+        std::lock_guard<std::mutex> rawLock(rawMutex);
+        rawInputRing.clear();
+        rawWallSecAccum = 0.0;
+        workerTargetEpoch = newEpoch;
+        workerTargetSpeed = effectiveSpeed;
+        workerTargetPitchLock = pitchLock;
+        workerResetRequested = true;
+    }
+    {
+        std::lock_guard<std::mutex> outLock(outputMutex);
+        stretchedOutputRing.clear();
+        outputEpoch = newEpoch;
+    }
+
+    hasLastDrainTime = false;
+    lastAppliedMode = nextMode;
     lastAppliedSpeed = effectiveSpeed;
-    pitchSafeStretchingActive.store(nextStretching, std::memory_order_release);
+    ffAudioMode.store(static_cast<int>(nextMode), std::memory_order_release);
+    workerCv.notify_one();
+}
+
+void syncFastForwardAudioLocked(bool soundEnabled, bool pitchSafeEnabled, bool forceReset = false)
+{
+    const bool hasFixedTarget = currentFastForwardMultiplier > 0.0f;
+    const float effectiveSpeed = currentFastForwardEnabled
+        ? (hasFixedTarget ? currentFastForwardMultiplier : -1.0f)
+        : 1.0f;
+    const bool fastForwardActive = currentFastForwardEnabled &&
+        (!hasFixedTarget || std::fabs(effectiveSpeed - 1.0f) > 0.02f);
+
+    FastForwardAudioMode nextMode = FastForwardAudioMode::Passthrough;
+    if (soundEnabled && fastForwardActive)
+    {
+        nextMode = pitchSafeEnabled
+            ? FastForwardAudioMode::PitchSafe
+            : FastForwardAudioMode::AntiCrackleBypass;
+    }
+
+    resetAudioPipelinesLocked(nextMode, effectiveSpeed, forceReset);
 }
 } // namespace
 
@@ -314,13 +630,12 @@ namespace MelonDSAndroid
         currentAudioSettings = audioSettings;
 
         {
-            std::lock_guard<std::mutex> lock(pitchSafeMutex);
+            std::lock_guard<std::mutex> lock(controlMutex);
             currentFastForwardEnabled = false;
-            lastAppliedStretching = false;
+            lastAppliedMode = FastForwardAudioMode::Passthrough;
             lastAppliedSpeed = 1.0f;
-            pitchSafeProcessor.init(kAudioSampleRate, kAudioChannels, pitchsafe::PitchSafePreset::lowLatencyGame());
-            clearPitchSafeBuffersLocked();
-            syncPitchSafeConfigLocked(audioSettings.soundEnabled, audioSettings.pitchSafeEnabled);
+            startPitchSafeWorkerLocked();
+            syncFastForwardAudioLocked(audioSettings.soundEnabled, audioSettings.pitchSafeEnabled, true);
         }
 
         if (audioSettings.soundEnabled)
@@ -358,8 +673,8 @@ namespace MelonDSAndroid
         currentAudioSettings = audioSettings;
 
         {
-            std::lock_guard<std::mutex> lock(pitchSafeMutex);
-            syncPitchSafeConfigLocked(audioSettings.soundEnabled, audioSettings.pitchSafeEnabled);
+            std::lock_guard<std::mutex> lock(controlMutex);
+            syncFastForwardAudioLocked(audioSettings.soundEnabled, audioSettings.pitchSafeEnabled);
         }
     }
 
@@ -369,9 +684,8 @@ namespace MelonDSAndroid
         if (outputCallback)
             outputCallback->activeInstance = activeInstance;
 
-        std::lock_guard<std::mutex> lock(pitchSafeMutex);
-        pitchSafeProcessor.reset();
-        clearPitchSafeBuffersLocked();
+        std::lock_guard<std::mutex> lock(controlMutex);
+        syncFastForwardAudioLocked(currentAudioSettings.soundEnabled, currentAudioSettings.pitchSafeEnabled, true);
     }
 
     void cleanupAudio()
@@ -379,11 +693,10 @@ namespace MelonDSAndroid
         cleanupAudioOutputStream();
         cleanupMicInputStream();
 
-        std::lock_guard<std::mutex> lock(pitchSafeMutex);
-        pitchSafeStretchingActive.store(false, std::memory_order_release);
+        std::lock_guard<std::mutex> lock(controlMutex);
         currentFastForwardEnabled = false;
-        pitchSafeProcessor.setSpeed(1.0f, false);
-        clearPitchSafeBuffersLocked();
+        syncFastForwardAudioLocked(false, false, true);
+        stopPitchSafeWorkerLocked();
     }
 
     void startAudio()
@@ -402,41 +715,77 @@ namespace MelonDSAndroid
         if (micInputStream)
             micInputStream->requestStop();
 
-        std::lock_guard<std::mutex> lock(pitchSafeMutex);
-        pitchSafeProcessor.reset();
-        clearPitchSafeBuffersLocked();
+        std::lock_guard<std::mutex> lock(controlMutex);
+        syncFastForwardAudioLocked(currentAudioSettings.soundEnabled, currentAudioSettings.pitchSafeEnabled, true);
     }
 
     void resetAudio()
     {
-        std::lock_guard<std::mutex> lock(pitchSafeMutex);
-        pitchSafeProcessor.reset();
-        clearPitchSafeBuffersLocked();
+        std::lock_guard<std::mutex> lock(controlMutex);
+        syncFastForwardAudioLocked(currentAudioSettings.soundEnabled, currentAudioSettings.pitchSafeEnabled, true);
     }
 
     void setFastForwardSpeedState(bool enabled, float multiplier)
     {
-        std::lock_guard<std::mutex> lock(pitchSafeMutex);
+        std::lock_guard<std::mutex> lock(controlMutex);
         currentFastForwardEnabled = enabled;
         currentFastForwardMultiplier = multiplier;
-        syncPitchSafeConfigLocked(currentAudioSettings.soundEnabled, currentAudioSettings.pitchSafeEnabled);
+        syncFastForwardAudioLocked(currentAudioSettings.soundEnabled, currentAudioSettings.pitchSafeEnabled);
     }
 
-    bool isPitchSafeStretchingActive()
+    bool isFastForwardAudioActive()
     {
-        return pitchSafeStretchingActive.load(std::memory_order_acquire);
+        return ffAudioMode.load(std::memory_order_acquire) != static_cast<int>(FastForwardAudioMode::Passthrough);
     }
 
     void processEmulatorAudio(MelonInstance& instance)
     {
-        if (!pitchSafeStretchingActive.load(std::memory_order_acquire))
+        const int modeInt = ffAudioMode.load(std::memory_order_acquire);
+        if (modeInt == static_cast<int>(FastForwardAudioMode::Passthrough))
         {
             return;
         }
 
-        std::lock_guard<std::mutex> lock(pitchSafeMutex);
-        if (!pitchSafeStretchingActive.load(std::memory_order_relaxed))
+        emulationDrainScratch.clear();
+        s16 chunk[kDrainChunkFrames * kAudioChannels];
+        while (true)
         {
+            const int readFrames = instance.readAudioOutput(chunk, kDrainChunkFrames);
+            if (readFrames <= 0)
+            {
+                break;
+            }
+            emulationDrainScratch.insert(
+                emulationDrainScratch.end(),
+                chunk,
+                chunk + static_cast<size_t>(readFrames) * kAudioChannels
+            );
+            if (readFrames < kDrainChunkFrames)
+            {
+                break;
+            }
+        }
+
+        const size_t totalInputFrames = emulationDrainScratch.size() / kAudioChannels;
+        if (totalInputFrames == 0)
+        {
+            return;
+        }
+
+        if (modeInt == static_cast<int>(FastForwardAudioMode::AntiCrackleBypass))
+        {
+            const uint64_t expectedEpoch = activeEpoch.load(std::memory_order_acquire);
+            std::lock_guard<std::mutex> outLock(outputMutex);
+            if (ffAudioMode.load(std::memory_order_relaxed) != static_cast<int>(FastForwardAudioMode::AntiCrackleBypass) ||
+                outputEpoch != expectedEpoch)
+            {
+                return;
+            }
+            stretchedOutputRing.pushFrames(emulationDrainScratch.data(), totalInputFrames);
+            if (stretchedOutputRing.sizeFrames() > kMaxBypassBufferFrames)
+            {
+                stretchedOutputRing.trimWithCrossfade(kTargetBypassBufferFrames, kCrossfadeFrames);
+            }
             return;
         }
 
@@ -449,81 +798,39 @@ namespace MelonDSAndroid
         lastDrainTime = now;
         hasLastDrainTime = true;
 
-        drainScratchBuffer.clear();
-        s16 chunk[kDrainChunkFrames * kAudioChannels];
-        while (true)
         {
-            const int readFrames = instance.readAudioOutput(chunk, kDrainChunkFrames);
-            if (readFrames <= 0)
+            std::lock_guard<std::mutex> rawLock(rawMutex);
+            if (ffAudioMode.load(std::memory_order_relaxed) != static_cast<int>(FastForwardAudioMode::PitchSafe))
             {
-                break;
+                return;
             }
-            drainScratchBuffer.insert(
-                drainScratchBuffer.end(),
-                chunk,
-                chunk + static_cast<size_t>(readFrames) * kAudioChannels
-            );
-            if (readFrames < kDrainChunkFrames)
+            rawInputRing.pushFrames(emulationDrainScratch.data(), totalInputFrames);
+            if (elapsedWallSec > 0.0 && elapsedWallSec < 0.25)
             {
-                break;
+                rawWallSecAccum += elapsedWallSec;
             }
         }
-
-        const size_t totalInputFrames = drainScratchBuffer.size() / kAudioChannels;
-        if (totalInputFrames == 0)
-        {
-            return;
-        }
-
-        const size_t bufferedFrames = stretchedPcmQueue.size() / kAudioChannels;
-        const size_t stretchedFrames = pitchSafeProcessor.processPcm16(
-            drainScratchBuffer.data(),
-            totalInputFrames,
-            elapsedWallSec,
-            bufferedFrames,
-            stretchedScratchBuffer
-        );
-
-        if (stretchedFrames > 0)
-        {
-            stretchedPcmQueue.insert(
-                stretchedPcmQueue.end(),
-                stretchedScratchBuffer.begin(),
-                stretchedScratchBuffer.end()
-            );
-
-            const size_t maxSamples = kMaxStretchedBufferFrames * kAudioChannels;
-            if (stretchedPcmQueue.size() > maxSamples)
-            {
-                const size_t excess = stretchedPcmQueue.size() - maxSamples;
-                stretchedPcmQueue.erase(stretchedPcmQueue.begin(), stretchedPcmQueue.begin() + static_cast<std::ptrdiff_t>(excess));
-            }
-        }
+        workerCv.notify_one();
     }
 
-    int readStretchedAudio(s16* buffer, int maxFrames)
+    int readFastForwardAudio(s16* buffer, int maxFrames)
     {
         if (buffer == nullptr || maxFrames <= 0)
         {
             return 0;
         }
 
-        std::lock_guard<std::mutex> lock(pitchSafeMutex);
-        if (!pitchSafeStretchingActive.load(std::memory_order_relaxed))
+        if (ffAudioMode.load(std::memory_order_acquire) == static_cast<int>(FastForwardAudioMode::Passthrough))
         {
             return -1;
         }
 
-        const size_t availableFrames = stretchedPcmQueue.size() / kAudioChannels;
-        const size_t framesToRead = std::min(static_cast<size_t>(maxFrames), availableFrames);
-        const size_t samplesToRead = framesToRead * kAudioChannels;
-
-        for (size_t i = 0; i < samplesToRead; ++i)
+        std::lock_guard<std::mutex> outLock(outputMutex);
+        if (ffAudioMode.load(std::memory_order_relaxed) == static_cast<int>(FastForwardAudioMode::Passthrough))
         {
-            buffer[i] = stretchedPcmQueue.front();
-            stretchedPcmQueue.pop_front();
+            return -1;
         }
 
-        return static_cast<int>(framesToRead);
+        return static_cast<int>(stretchedOutputRing.popFrames(buffer, static_cast<size_t>(maxFrames)));
     }
 }

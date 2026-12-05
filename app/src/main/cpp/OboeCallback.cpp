@@ -3,6 +3,7 @@
 #include "types.h"
 #include "Platform.h"
 #include "SPU.h"
+#include <algorithm>
 
 using namespace melonDS;
 
@@ -31,9 +32,11 @@ OboeCallback::onAudioReady(oboe::AudioStream *stream, void *audioData, int32_t n
     if (len_in > numFrames) len_in = numFrames;
 
     int num_in = -1;
-    if (MelonDSAndroid::isPitchSafeStretchingActive())
+    bool ffAudioManaged = false;
+    if (MelonDSAndroid::isFastForwardAudioActive())
     {
-        num_in = MelonDSAndroid::readStretchedAudio((s16*) audioData, len_in);
+        num_in = MelonDSAndroid::readFastForwardAudio((s16*) audioData, len_in);
+        ffAudioManaged = (num_in >= 0);
     }
 
     if (num_in < 0)
@@ -56,10 +59,27 @@ OboeCallback::onAudioReady(oboe::AudioStream *stream, void *audioData, int32_t n
 
     if (num_in < len_in)
     {
-        int last = num_in - 1;
+        if (ffAudioManaged)
+        {
+            s16* samples = (s16*) audioData;
+            const int fadeFrames = std::min(num_in, 16);
+            const int fadeStart = num_in - fadeFrames;
+            for (int i = 0; i < fadeFrames; i++)
+            {
+                const int32_t gain = fadeFrames - i;
+                const int idx = (fadeStart + i) * 2;
+                samples[idx] = static_cast<s16>((static_cast<int32_t>(samples[idx]) * gain) / fadeFrames);
+                samples[idx + 1] = static_cast<s16>((static_cast<int32_t>(samples[idx + 1]) * gain) / fadeFrames);
+            }
+            memset(samples + num_in * 2, 0, static_cast<size_t>(len_in - num_in) * sizeof(s16) * 2);
+        }
+        else
+        {
+            int last = num_in - 1;
 
-        for (int i = num_in; i < len_in; i++)
-            ((u32*)audioData)[i] = ((u32*)audioData)[last];
+            for (int i = num_in; i < len_in; i++)
+                ((u32*)audioData)[i] = ((u32*)audioData)[last];
+        }
     }
 
     if (_recordingStream) [[unlikely]]

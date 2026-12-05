@@ -97,6 +97,7 @@ void PitchSafeProcessor::reset() {
         emaSpeed_ = 1.0;
     }
 
+    lastAppliedTempo_ = 1.0;
     accumWallSec_ = 0.0;
     accumInputFrames_ = 0;
 }
@@ -140,7 +141,10 @@ size_t PitchSafeProcessor::processPcm16(
         1.0 + std::clamp((bufSec - kTargetBufferSec) * kBufferKp, -kMaxBufferCorr, kMaxBufferCorr);
 
     const double effectiveTempo = std::clamp(emaSpeed_ * bufCorrection, kMinTempo, kMaxTempo);
-    soundTouch_->setTempo(effectiveTempo);
+    if (std::fabs(effectiveTempo - lastAppliedTempo_) > 0.005) {
+        soundTouch_->setTempo(effectiveTempo);
+        lastAppliedTempo_ = effectiveTempo;
+    }
     soundTouch_->putSamples(
         reinterpret_cast<const soundtouch::SAMPLETYPE*>(input),
         static_cast<unsigned int>(inputFrames)

@@ -213,17 +213,39 @@ void TDStretch::overlap(SAMPLETYPE* pOutput, const SAMPLETYPE* pInput, uint ovlP
 }
 
 double TDStretch::calcCrossCorr(const SAMPLETYPE* mixingPos, const SAMPLETYPE* compare, double& norm) {
-    double corr = 0.0;
-    double lnorm = 0.0;
+    int64_t corr = 0;
+    int64_t lnorm = 0;
+    const int step = channels * 2;
     const int totalSamples = overlapLength * channels;
-    for (int i = 0; i < totalSamples; ++i) {
-        const double a = static_cast<double>(mixingPos[i]);
-        const double b = static_cast<double>(compare[i]);
-        corr += a * b;
-        lnorm += a * a;
+
+    if (channels == 2) {
+        for (int i = 0; i < totalSamples; i += 4) {
+            const int32_t a0 = mixingPos[i];
+            const int32_t b0 = compare[i];
+            const int32_t a1 = mixingPos[i + 1];
+            const int32_t b1 = compare[i + 1];
+            corr += static_cast<int64_t>(a0) * b0 + static_cast<int64_t>(a1) * b1;
+            lnorm += static_cast<int64_t>(a0) * a0 + static_cast<int64_t>(a1) * a1;
+        }
+    } else {
+        for (int i = 0; i < totalSamples; i += step) {
+            for (int ch = 0; ch < channels; ++ch) {
+                const int32_t a = mixingPos[i + ch];
+                const int32_t b = compare[i + ch];
+                corr += static_cast<int64_t>(a) * b;
+                lnorm += static_cast<int64_t>(a) * a;
+            }
+        }
     }
-    norm = lnorm;
-    return corr / std::sqrt(std::max(lnorm, 1.0));
+
+    if (lnorm <= 0) {
+        norm = 1.0;
+        return 0.0;
+    }
+
+    norm = static_cast<double>(lnorm);
+    const double dcorr = static_cast<double>(corr);
+    return (corr >= 0) ? ((dcorr * dcorr) / norm) : -((dcorr * dcorr) / norm);
 }
 
 double TDStretch::calcCrossCorrAccumulate(const SAMPLETYPE* mixingPos, const SAMPLETYPE* compare, double& norm) {
@@ -250,8 +272,8 @@ int TDStretch::seekBestOverlapPositionQuick(const SAMPLETYPE* refPos) {
     double norm = 0.0;
     double bestCorr = calcCrossCorr(refPos, pMidBuffer, norm);
 
-    // Coarse scan step 4 frames
-    for (int i = 4; i < seekLength; i += 4) {
+    // Stage 1: coarse scan step 16 frames
+    for (int i = 16; i < seekLength; i += 16) {
         const double corr = calcCrossCorrAccumulate(refPos + i * channels, pMidBuffer, norm);
         if (corr > bestCorr) {
             bestCorr = corr;
@@ -259,11 +281,27 @@ int TDStretch::seekBestOverlapPositionQuick(const SAMPLETYPE* refPos) {
         }
     }
 
-    // Fine scan around coarse best [-3 .. +3]
-    const int start = std::max(0, bestOffs - 3);
-    const int end = std::min(seekLength - 1, bestOffs + 3);
-    for (int i = start; i <= end; ++i) {
-        if (i == bestOffs) {
+    // Stage 2: medium scan step 4 around coarse best [-12 .. +12]
+    const int medStart = std::max(0, bestOffs - 12);
+    const int medEnd = std::min(seekLength - 1, bestOffs + 12);
+    const int coarseBest = bestOffs;
+    for (int i = medStart; i <= medEnd; i += 4) {
+        if (i == coarseBest) {
+            continue;
+        }
+        const double corr = calcCrossCorrAccumulate(refPos + i * channels, pMidBuffer, norm);
+        if (corr > bestCorr) {
+            bestCorr = corr;
+            bestOffs = i;
+        }
+    }
+
+    // Stage 3: fine scan step 1 around medium best [-3 .. +3]
+    const int fineStart = std::max(0, bestOffs - 3);
+    const int fineEnd = std::min(seekLength - 1, bestOffs + 3);
+    const int medBest = bestOffs;
+    for (int i = fineStart; i <= fineEnd; ++i) {
+        if (i == medBest) {
             continue;
         }
         const double corr = calcCrossCorrAccumulate(refPos + i * channels, pMidBuffer, norm);
