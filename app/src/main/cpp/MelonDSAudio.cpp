@@ -194,8 +194,7 @@ bool workerTargetLight = false;
 PcmRingBuffer stretchedOutputRing;
 uint64_t outputEpoch = 1;
 
-// Emulation-thread-only scratch state
-std::vector<melonDS::s16> emulationDrainScratch;
+// Emulation-thread-only drain timing state
 bool hasLastDrainTime = false;
 std::chrono::steady_clock::time_point lastDrainTime;
 
@@ -761,8 +760,65 @@ namespace MelonDSAndroid
             return;
         }
 
-        emulationDrainScratch.clear();
+        // Drain the core's SPU output and push each chunk straight into its
+        // destination ring. The previous version first accumulated the whole
+        // drain in a scratch vector and then copied it into the ring, so
+        // every produced sample was copied three times on the emulation
+        // thread (ReadOutput + scratch insert + ring push), at fast-forward
+        // production rate. Pushing per chunk removes the scratch copy.
         s16 chunk[kDrainChunkFrames * kAudioChannels];
+
+        if (modeInt == static_cast<int>(FastForwardAudioMode::AntiCrackleBypass))
+        {
+            const uint64_t expectedEpoch = activeEpoch.load(std::memory_order_acquire);
+            bool pushedAny = false;
+            while (true)
+            {
+                const int readFrames = instance.readAudioOutput(chunk, kDrainChunkFrames);
+                if (readFrames <= 0)
+                {
+                    break;
+                }
+
+                {
+                    std::lock_guard<std::mutex> outLock(outputMutex);
+                    if (ffAudioMode.load(std::memory_order_relaxed) != static_cast<int>(FastForwardAudioMode::AntiCrackleBypass) ||
+                        outputEpoch != expectedEpoch)
+                    {
+                        return;
+                    }
+                    stretchedOutputRing.pushFrames(chunk, static_cast<size_t>(readFrames));
+                    pushedAny = true;
+                }
+
+                if (readFrames < kDrainChunkFrames)
+                {
+                    break;
+                }
+            }
+
+            if (pushedAny)
+            {
+                std::lock_guard<std::mutex> outLock(outputMutex);
+                if (ffAudioMode.load(std::memory_order_relaxed) == static_cast<int>(FastForwardAudioMode::AntiCrackleBypass) &&
+                    outputEpoch == expectedEpoch &&
+                    stretchedOutputRing.sizeFrames() > kMaxBypassBufferFrames)
+                {
+                    stretchedOutputRing.trimWithCrossfade(kTargetBypassBufferFrames, kCrossfadeFrames);
+                }
+            }
+            return;
+        }
+
+        // PitchSafe mode: feed the worker thread's raw input ring.
+        const auto now = std::chrono::steady_clock::now();
+        double elapsedWallSec = 0.0;
+        if (hasLastDrainTime)
+        {
+            elapsedWallSec = std::chrono::duration<double>(now - lastDrainTime).count();
+        }
+
+        bool pushedAny = false;
         while (true)
         {
             const int readFrames = instance.readAudioOutput(chunk, kDrainChunkFrames);
@@ -770,62 +826,39 @@ namespace MelonDSAndroid
             {
                 break;
             }
-            emulationDrainScratch.insert(
-                emulationDrainScratch.end(),
-                chunk,
-                chunk + static_cast<size_t>(readFrames) * kAudioChannels
-            );
+
+            {
+                std::lock_guard<std::mutex> rawLock(rawMutex);
+                if (ffAudioMode.load(std::memory_order_relaxed) != static_cast<int>(FastForwardAudioMode::PitchSafe))
+                {
+                    return;
+                }
+                if (!pushedAny)
+                {
+                    // Commit the drain timestamp and accumulate the wall time
+                    // in the same critical section as the first push, so the
+                    // worker always sees them together.
+                    lastDrainTime = now;
+                    hasLastDrainTime = true;
+                    if (elapsedWallSec > 0.0 && elapsedWallSec < 0.25)
+                    {
+                        rawWallSecAccum += elapsedWallSec;
+                    }
+                }
+                rawInputRing.pushFrames(chunk, static_cast<size_t>(readFrames));
+                pushedAny = true;
+            }
+
             if (readFrames < kDrainChunkFrames)
             {
                 break;
             }
         }
 
-        const size_t totalInputFrames = emulationDrainScratch.size() / kAudioChannels;
-        if (totalInputFrames == 0)
+        if (pushedAny)
         {
-            return;
+            workerCv.notify_one();
         }
-
-        if (modeInt == static_cast<int>(FastForwardAudioMode::AntiCrackleBypass))
-        {
-            const uint64_t expectedEpoch = activeEpoch.load(std::memory_order_acquire);
-            std::lock_guard<std::mutex> outLock(outputMutex);
-            if (ffAudioMode.load(std::memory_order_relaxed) != static_cast<int>(FastForwardAudioMode::AntiCrackleBypass) ||
-                outputEpoch != expectedEpoch)
-            {
-                return;
-            }
-            stretchedOutputRing.pushFrames(emulationDrainScratch.data(), totalInputFrames);
-            if (stretchedOutputRing.sizeFrames() > kMaxBypassBufferFrames)
-            {
-                stretchedOutputRing.trimWithCrossfade(kTargetBypassBufferFrames, kCrossfadeFrames);
-            }
-            return;
-        }
-
-        const auto now = std::chrono::steady_clock::now();
-        double elapsedWallSec = 0.0;
-        if (hasLastDrainTime)
-        {
-            elapsedWallSec = std::chrono::duration<double>(now - lastDrainTime).count();
-        }
-        lastDrainTime = now;
-        hasLastDrainTime = true;
-
-        {
-            std::lock_guard<std::mutex> rawLock(rawMutex);
-            if (ffAudioMode.load(std::memory_order_relaxed) != static_cast<int>(FastForwardAudioMode::PitchSafe))
-            {
-                return;
-            }
-            rawInputRing.pushFrames(emulationDrainScratch.data(), totalInputFrames);
-            if (elapsedWallSec > 0.0 && elapsedWallSec < 0.25)
-            {
-                rawWallSecAccum += elapsedWallSec;
-            }
-        }
-        workerCv.notify_one();
     }
 
     int readFastForwardAudio(s16* buffer, int maxFrames)
