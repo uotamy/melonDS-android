@@ -31,7 +31,7 @@ OboeCallback::onAudioReady(oboe::AudioStream *stream, void *audioData, int32_t n
     if (len_in > numFrames) len_in = numFrames;
 
     int num_in = -1;
-    if (MelonDSAndroid::isPitchSafeStretchingActive())
+    if (MelonDSAndroid::isAudioQueueActive())
     {
         num_in = MelonDSAndroid::readStretchedAudio((s16*) audioData, len_in);
     }

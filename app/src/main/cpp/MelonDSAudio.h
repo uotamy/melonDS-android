@@ -23,6 +23,7 @@ namespace MelonDSAndroid
 
     extern void setFastForwardSpeedState(bool enabled, float multiplier);
     extern bool isPitchSafeStretchingActive();
+    extern bool isAudioQueueActive();
     extern void processEmulatorAudio(MelonInstance& instance);
     extern int readStretchedAudio(melonDS::s16* buffer, int maxFrames);
 }

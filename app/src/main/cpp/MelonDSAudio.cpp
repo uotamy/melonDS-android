@@ -25,11 +25,16 @@ constexpr int kDrainChunkFrames = 2048;
 std::mutex pitchSafeMutex;
 pitchsafe::PitchSafeProcessor pitchSafeProcessor;
 std::atomic<bool> pitchSafeStretchingActive{false};
+std::atomic<bool> lightModeActive{false};
+std::atomic<bool> audioQueueActive{false};
 
 bool currentFastForwardEnabled = false;
 float currentFastForwardMultiplier = 1.0f;
 bool lastAppliedStretching = false;
 float lastAppliedSpeed = 1.0f;
+bool lastAppliedLightMode = false;
+float lastAppliedLightSpeed = 1.0f;
+float currentEffectiveSpeed = 1.0f;
 
 std::deque<melonDS::s16> stretchedPcmQueue;
 std::vector<melonDS::s16> drainScratchBuffer;
@@ -37,10 +42,68 @@ std::vector<melonDS::s16> stretchedScratchBuffer;
 bool hasLastDrainTime = false;
 std::chrono::steady_clock::time_point lastDrainTime;
 
+// Lightweight fast-forward fallback (used when pitchsafe is off): a fractional
+// area-averaging decimator that converts the overproduced core PCM down to
+// real-time rate so the Oboe callback never reads discontinuous buffer chunks.
+// State is carried across calls; all fields are guarded by pitchSafeMutex.
+double decimStep = 2.0;
+double decimSumL = 0.0;
+double decimSumR = 0.0;
+double decimWeight = 0.0;
+double decimWindowRemaining = 2.0;
+double lightMeasuredSpeed = 2.0;
+
+void resetDecimatorLocked()
+{
+    decimSumL = 0.0;
+    decimSumR = 0.0;
+    decimWeight = 0.0;
+    decimWindowRemaining = decimStep;
+}
+
 void clearPitchSafeBuffersLocked()
 {
     stretchedPcmQueue.clear();
     hasLastDrainTime = false;
+    resetDecimatorLocked();
+}
+
+// Averages the drained PCM by factor `step` (input frames per output frame)
+// into stretchedScratchBuffer. Returns the number of output frames produced.
+size_t decimatePcm16Locked(const melonDS::s16* input, size_t inputFrames, double step)
+{
+    decimStep = step;
+    stretchedScratchBuffer.clear();
+
+    for (size_t i = 0; i < inputFrames; ++i)
+    {
+        const double inL = input[i * kAudioChannels];
+        const double inR = input[i * kAudioChannels + 1];
+        double remain = 1.0;
+        while (remain > 0.0)
+        {
+            const double take = std::min(remain, decimWindowRemaining);
+            decimSumL += take * inL;
+            decimSumR += take * inR;
+            decimWeight += take;
+            decimWindowRemaining -= take;
+            remain -= take;
+            if (decimWindowRemaining < 1e-9)
+            {
+                const double invWeight = decimWeight > 0.0 ? 1.0 / decimWeight : 0.0;
+                const double outL = std::clamp(decimSumL * invWeight, -32768.0, 32767.0);
+                const double outR = std::clamp(decimSumR * invWeight, -32768.0, 32767.0);
+                stretchedScratchBuffer.push_back(static_cast<melonDS::s16>(std::lround(outL)));
+                stretchedScratchBuffer.push_back(static_cast<melonDS::s16>(std::lround(outR)));
+                decimSumL = 0.0;
+                decimSumR = 0.0;
+                decimWeight = 0.0;
+                decimWindowRemaining = decimStep;
+            }
+        }
+    }
+
+    return stretchedScratchBuffer.size() / kAudioChannels;
 }
 
 void syncPitchSafeConfigLocked(bool soundEnabled, bool pitchSafeEnabled)
@@ -58,20 +121,37 @@ void syncPitchSafeConfigLocked(bool soundEnabled, bool pitchSafeEnabled)
     pitchSafeProcessor.setSpeed(effectiveSpeed, lockEnabled);
     const bool nextStretching = pitchSafeProcessor.isStretchingEnabled();
 
+    // Light mode: fast-forward is on (fixed multiplier > 1.02, or unlimited)
+    // but pitchsafe is disabled. The drain path still runs, feeding the queue
+    // through the cheap decimator instead of SoundTouch.
+    const bool nextLightMode = soundEnabled && !pitchSafeEnabled && currentFastForwardEnabled &&
+        (effectiveSpeed <= 0.0f || effectiveSpeed > 1.02f);
+
     const bool speedChanged = (nextStretching != lastAppliedStretching) ||
         (nextStretching && (
             (effectiveSpeed <= 0.0f) != (lastAppliedSpeed <= 0.0f) ||
             (effectiveSpeed > 0.0f && std::fabs(effectiveSpeed - lastAppliedSpeed) > 0.01f)
         ));
 
-    if (speedChanged)
+    const bool lightSpeedChanged = (nextLightMode != lastAppliedLightMode) ||
+        (nextLightMode && (
+            (effectiveSpeed <= 0.0f) != (lastAppliedLightSpeed <= 0.0f) ||
+            (effectiveSpeed > 0.0f && std::fabs(effectiveSpeed - lastAppliedLightSpeed) > 0.01f)
+        ));
+
+    if (speedChanged || lightSpeedChanged)
     {
         clearPitchSafeBuffersLocked();
     }
 
     lastAppliedStretching = nextStretching;
     lastAppliedSpeed = effectiveSpeed;
+    lastAppliedLightMode = nextLightMode;
+    lastAppliedLightSpeed = effectiveSpeed;
+    currentEffectiveSpeed = effectiveSpeed;
     pitchSafeStretchingActive.store(nextStretching, std::memory_order_release);
+    lightModeActive.store(nextLightMode, std::memory_order_release);
+    audioQueueActive.store(nextStretching || nextLightMode, std::memory_order_release);
 }
 } // namespace
 
@@ -318,6 +398,8 @@ namespace MelonDSAndroid
             currentFastForwardEnabled = false;
             lastAppliedStretching = false;
             lastAppliedSpeed = 1.0f;
+            lastAppliedLightMode = false;
+            lastAppliedLightSpeed = 1.0f;
             pitchSafeProcessor.init(kAudioSampleRate, kAudioChannels, pitchsafe::PitchSafePreset::lowLatencyGame());
             clearPitchSafeBuffersLocked();
             syncPitchSafeConfigLocked(audioSettings.soundEnabled, audioSettings.pitchSafeEnabled);
@@ -381,6 +463,8 @@ namespace MelonDSAndroid
 
         std::lock_guard<std::mutex> lock(pitchSafeMutex);
         pitchSafeStretchingActive.store(false, std::memory_order_release);
+        lightModeActive.store(false, std::memory_order_release);
+        audioQueueActive.store(false, std::memory_order_release);
         currentFastForwardEnabled = false;
         pitchSafeProcessor.setSpeed(1.0f, false);
         clearPitchSafeBuffersLocked();
@@ -427,15 +511,20 @@ namespace MelonDSAndroid
         return pitchSafeStretchingActive.load(std::memory_order_acquire);
     }
 
+    bool isAudioQueueActive()
+    {
+        return audioQueueActive.load(std::memory_order_acquire);
+    }
+
     void processEmulatorAudio(MelonInstance& instance)
     {
-        if (!pitchSafeStretchingActive.load(std::memory_order_acquire))
+        if (!audioQueueActive.load(std::memory_order_acquire))
         {
             return;
         }
 
         std::lock_guard<std::mutex> lock(pitchSafeMutex);
-        if (!pitchSafeStretchingActive.load(std::memory_order_relaxed))
+        if (!audioQueueActive.load(std::memory_order_relaxed))
         {
             return;
         }
@@ -475,16 +564,44 @@ namespace MelonDSAndroid
             return;
         }
 
-        const size_t bufferedFrames = stretchedPcmQueue.size() / kAudioChannels;
-        const size_t stretchedFrames = pitchSafeProcessor.processPcm16(
-            drainScratchBuffer.data(),
-            totalInputFrames,
-            elapsedWallSec,
-            bufferedFrames,
-            stretchedScratchBuffer
-        );
+        size_t outFrames = 0;
+        if (pitchSafeStretchingActive.load(std::memory_order_relaxed))
+        {
+            const size_t bufferedFrames = stretchedPcmQueue.size() / kAudioChannels;
+            outFrames = pitchSafeProcessor.processPcm16(
+                drainScratchBuffer.data(),
+                totalInputFrames,
+                elapsedWallSec,
+                bufferedFrames,
+                stretchedScratchBuffer
+            );
+        }
+        else
+        {
+            // Light mode: decimate by the fixed multiplier, or by an EMA of the
+            // measured production rate when fast-forward is unlimited.
+            double step;
+            if (currentEffectiveSpeed > 0.0f)
+            {
+                step = currentEffectiveSpeed;
+            }
+            else
+            {
+                if (elapsedWallSec > 0.001)
+                {
+                    const double measured =
+                        (static_cast<double>(totalInputFrames) / kAudioSampleRate) / elapsedWallSec;
+                    if (measured > 1.0)
+                    {
+                        lightMeasuredSpeed = std::clamp(lightMeasuredSpeed * 0.7 + measured * 0.3, 1.05, 16.0);
+                    }
+                }
+                step = lightMeasuredSpeed;
+            }
+            outFrames = decimatePcm16Locked(drainScratchBuffer.data(), totalInputFrames, step);
+        }
 
-        if (stretchedFrames > 0)
+        if (outFrames > 0)
         {
             stretchedPcmQueue.insert(
                 stretchedPcmQueue.end(),
@@ -509,7 +626,7 @@ namespace MelonDSAndroid
         }
 
         std::lock_guard<std::mutex> lock(pitchSafeMutex);
-        if (!pitchSafeStretchingActive.load(std::memory_order_relaxed))
+        if (!audioQueueActive.load(std::memory_order_relaxed))
         {
             return -1;
         }
