@@ -1,0 +1,68 @@
+name: Build release APK (2.0.1)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: zulu
+          cache: gradle
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android SDK packages
+        run: |
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null
+          "$SDKMANAGER" "platforms;android-36" "cmake;3.22.1" "ndk;28.0.13004108"
+
+      # CI-only signing: the upstream release workflow injects the real
+      # keystore from secrets into local.properties. We do the same, but with
+      # a freshly generated standard Android debug keystore. Signing does not
+      # affect code or speed; no tracked app sources are modified.
+      - name: Prepare CI signing keystore
+        run: |
+          keytool -genkeypair -v \
+            -keystore "$GITHUB_WORKSPACE/keystore.jks" \
+            -storepass android -keypass android \
+            -alias androiddebugkey -keyalg RSA -keysize 2048 -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+          {
+            echo "sdk.dir=$ANDROID_HOME"
+            echo "MELONDS_KEYSTORE=$GITHUB_WORKSPACE/keystore.jks"
+            echo "MELONDS_KEYSTORE_PASSWORD=android"
+            echo "MELONDS_KEY_ALIAS=androiddebugkey"
+            echo "MELONDS_KEY_PASSWORD=android"
+          } > local.properties
+
+      - name: Build release APK
+        run: |
+          chmod +x ./gradlew
+          ./gradlew :app:assembleGitHubProdRelease --no-daemon
+
+      - name: Report native build configuration
+        run: |
+          CACHE=$(find app/.cxx -name CMakeCache.txt | head -1)
+          echo "CMakeCache: $CACHE"
+          grep -E "^CMAKE_BUILD_TYPE" "$CACHE" || true
+          NINJA=$(find app/.cxx -name build.ninja | head -1)
+          echo "build.ninja: $NINJA"
+          grep -m1 -oE "\-O[0-3sgz]" "$NINJA" || true
+          grep -m1 "FLAGS =" "$NINJA" || true
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: melonds-2.0.1-release-apk
+          path: app/build/outputs/apk/gitHubProd/release/app-gitHub-prod-release.apk
+          if-no-files-found: error
